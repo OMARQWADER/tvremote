@@ -1,0 +1,242 @@
+name: Build TV Remote APK
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project and build
+        run: |
+          set -e
+          mkdir -p .
+          cat > settings.gradle.kts <<'KTEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "TVRemote"
+          include(":app")
+          KTEOF
+          mkdir -p .
+          cat > build.gradle.kts <<'KTEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          KTEOF
+          mkdir -p .
+          cat > gradle.properties <<'KTEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          KTEOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'KTEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.tvremote"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.tvremote"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.activity:activity-compose:1.9.0")
+          }
+          KTEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'KTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.TRANSMIT_IR"/>
+              <uses-feature android:name="android.hardware.consumerir" android:required="false"/>
+              <application android:label="ريموت التلفاز" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          KTEOF
+          mkdir -p app/src/main/java/com/example/tvremote
+          cat > app/src/main/java/com/example/tvremote/MainActivity.kt <<'KTEOF'
+          package com.example.tvremote
+
+          import android.content.Context
+          import android.hardware.ConsumerIrManager
+          import android.os.Bundle
+          import android.view.HapticFeedbackConstants
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.combinedClickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalLayoutDirection
+          import androidx.compose.ui.platform.LocalView
+          import androidx.compose.ui.unit.LayoutDirection
+          import androidx.compose.ui.unit.dp
+          import kotlinx.coroutines.delay
+
+          // بروتوكول NEC (الأشهر في تلفزيونات Hitachi)
+          fun necPattern(addr: Int, cmd: Int): IntArray {
+              val bytes = intArrayOf(addr and 0xFF, addr.inv() and 0xFF, cmd and 0xFF, cmd.inv() and 0xFF)
+              val p = ArrayList<Int>()
+              p += 9000; p += 4500
+              for (b in bytes) for (i in 0..7) { p += 560; p += if ((b shr i) and 1 == 1) 1690 else 560 }
+              p += 560; p += 40000
+              return p.toIntArray()
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val ir = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                              Surface(Modifier.fillMaxSize()) { RemoteScreen(ir) }
+                          }
+                      }
+                  }
+              }
+          }
+
+          val names = listOf(
+              "⏻ تشغيل", "🔇 كتم", "📺 مصدر",
+              "🔊 صوت +", "🔉 صوت −", "قائمة",
+              "قناة +", "قناة −", "رجوع",
+              "▲", "▼", "◀", "▶", "OK"
+          )
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun RemoteScreen(ir: ConsumerIrManager?) {
+              val ctx = LocalContext.current
+              val view = LocalView.current
+              val prefs = remember { ctx.getSharedPreferences("ir", 0) }
+              var addr by remember { mutableStateOf(prefs.getString("addr", "50")!!) }
+              val cmds = remember {
+                  mutableStateMapOf<String, Int>().apply { names.forEachIndexed { i, n -> put(n, prefs.getInt(n, i)) } }
+              }
+              var editing by remember { mutableStateOf<String?>(null) }
+              var editText by remember { mutableStateOf("") }
+              var scanning by remember { mutableStateOf(false) }
+              var scanCmd by remember { mutableStateOf(0) }
+              var assign by remember { mutableStateOf<Int?>(null) }
+
+              fun send(c: Int) {
+                  val a = addr.toIntOrNull(16) ?: return
+                  if (ir?.hasIrEmitter() == true) ir.transmit(38000, necPattern(a, c))
+              }
+
+              LaunchedEffect(scanning) {
+                  if (scanning) {
+                      scanCmd = 0
+                      while (scanCmd < 256) { send(scanCmd); delay(600); scanCmd++ }
+                      scanning = false
+                  }
+              }
+
+              Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  if (ir?.hasIrEmitter() != true) Text("⚠️ هذا الجوال ما فيه IR blaster")
+                  OutlinedTextField(
+                      value = addr,
+                      onValueChange = { addr = it.take(2); prefs.edit().putString("addr", addr).apply() },
+                      label = { Text("عنوان التلفاز (Hex)") },
+                      modifier = Modifier.fillMaxWidth(), singleLine = true
+                  )
+                  Button(
+                      onClick = { if (scanning) { scanning = false; assign = scanCmd } else scanning = true },
+                      modifier = Modifier.fillMaxWidth()
+                  ) { Text(if (scanning) "⛔ وقف (الأمر الحالي: $scanCmd)" else "🔍 ابحث عن الأوامر (وقف لما التلفاز يتجاوب)") }
+
+                  names.chunked(3).forEach { row ->
+                      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                          row.forEach { n ->
+                              Card(
+                                  Modifier.weight(1f).height(64.dp).combinedClickable(
+                                      onClick = { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); send(cmds[n] ?: 0) },
+                                      onLongClick = { editing = n; editText = "%02X".format(cmds[n] ?: 0) }
+                                  )
+                              ) { Box(Modifier.fillMaxSize(), Alignment.Center) { Text(n) } }
+                          }
+                          repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                      }
+                  }
+                  Text("ضغطة طويلة على أي زر لتغيير أمره يدوياً", style = MaterialTheme.typography.bodySmall)
+              }
+
+              assign?.let { c ->
+                  AlertDialog(
+                      onDismissRequest = { assign = null },
+                      confirmButton = {},
+                      dismissButton = { TextButton({ assign = null }) { Text("إلغاء") } },
+                      title = { Text("الأمر %02X: شو عمل بالتلفاز؟".format(c)) },
+                      text = {
+                          Column(Modifier.verticalScroll(rememberScrollState())) {
+                              names.forEach { n ->
+                                  TextButton({ cmds[n] = c; prefs.edit().putInt(n, c).apply(); assign = null }) { Text(n) }
+                              }
+                          }
+                      }
+                  )
+              }
+
+              editing?.let { n ->
+                  AlertDialog(
+                      onDismissRequest = { editing = null },
+                      title = { Text("أمر $n (Hex)") },
+                      text = { OutlinedTextField(editText, { editText = it.take(2) }, singleLine = true) },
+                      confirmButton = {
+                          TextButton({
+                              editText.toIntOrNull(16)?.let { cmds[n] = it; prefs.edit().putInt(n, it).apply() }
+                              editing = null
+                          }) { Text("حفظ") }
+                      }
+                  )
+              }
+          }
+          KTEOF
+          gradle assembleDebug --no-daemon
+
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: TV Remote v${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
